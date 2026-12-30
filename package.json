@@ -4,13 +4,15 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "main": "./index.js",
   "description": "跨对话长期记忆：一场对话一本。0.3.4 = 0.3.3（引用定位精准化 + 阶段总览网页 + 5 步进度页）+ JEV 本地判官（判断类调用先走本地 AutoTrust 9B 决策模型 jev-judge/jev_judge.py，双侧门控、拿不准自动回退大模型，0 云端 token；默认 llm 档行为同 0.3.3）。",
   "exports": {
     ".": "./index.js",
     "./client": "./lib/client.js",
     "./retrieval": "./retrieval.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",

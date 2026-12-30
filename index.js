@@ -302,12 +302,30 @@ function clampRelationalValue(key, value) {
 }
 
 // ── §2 宿主服务桥接 ────────────────────────────────────────────────
-// 声明本插件要用到的宿主能力。
-// 「settingsPanel」是本版新增的：宿主没有它插件照样跑（§9 里有回退），
-// 列在 inject 里只是「有就给我」，没有不报错。
-export const inject = ['llm', 'sessionQuery', 'commands', 'systemPrompt', 'timer', 'sessions', 'webServer']
+// 零顶层强依赖（inject = []）：由内部各模块通过 ctx.inject 按需独立挂载，
+// 避免宿主大版本升级改名/延迟任意单个服务就把整只插件挡在 apply() 门外。
+export const inject = []
 
 export function apply(ctx, rawConfig = {}) {
+  // 注意：Cordis 4.x 中未声明 inject 时直接读 `ctx.xxx` 属性会抛 `cannot get property "xxx" without inject`，
+  // 必须优先走 `ctx.get('xxx')`（无 inject 也不抛错），仅在无 ctx.get 的离线测试 mock 上才回退直接读属性。
+  const getSvc = (c, name) => {
+    if (typeof c?.get === 'function') {
+      const v = c.get(name)
+      if (v !== undefined && v !== null) return v
+    }
+    try { return c?.[name] } catch { return undefined }
+  }
+  const getLlm = (c = ctx) => getSvc(c, 'llm')
+  const getSessionQuery = (c = ctx) => getSvc(c, 'sessionQuery')
+  const onService = (name, fn) => {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject([name], (subCtx) => fn(subCtx, getSvc(subCtx, name)))
+    } else {
+      const svc = getSvc(ctx, name)
+      if (svc) fn(ctx, svc)
+    }
+  }
   // volatile 字段在宿主那里是 { get() } 包装的引用（为了能原地更新）。
   // 统一解包；配置用 getter 现读，设置页改完立刻生效。
   const unwrap = (v) => {
@@ -333,9 +351,11 @@ export function apply(ctx, rawConfig = {}) {
   }
   const relParamsOf = (cfg) => ({ ...DEFAULTS.relational, ...((cfg || config).relational || {}) })
 
-  // timer 服务混进来的 setTimeout；宿主没有就退回全局的
+  // 绝不直接访问 ctx.setTimeout（Cordis 4.x 未 inject timer 时读属性会直接抛错），
+  // 统一走 ctx.get('std:timer') / ctx.get('timer') 或回退 Node 原生 globalThis.setTimeout。
   const defer = (fn, ms) => {
-    if (typeof ctx.setTimeout === 'function') return ctx.setTimeout(fn, ms)
+    const tSvc = getSvc(ctx, 'std:timer') || getSvc(ctx, 'timer')
+    if (typeof tSvc?.setTimeout === 'function') return tSvc.setTimeout(fn, ms)
     const t = globalThis.setTimeout(fn, ms)
     return () => globalThis.clearTimeout(t)
   }
@@ -410,33 +430,36 @@ export function apply(ctx, rawConfig = {}) {
     runtime.promptIndex = buildCompactPromptIndex(runtime.knownDirs)
   }
 
-  ctx.effect(() =>
-    ctx.systemPrompt.section({
-      name: 'memo-long-term',
-      order: 820,
-      text: () => {
-        if (!runtime.knownDirs.length) return ''
-        if (!runtime.promptIndex) refreshPromptIndexSync()
-        const lines = [
-          '## 长期记忆（memory/）',
-          '',
-          '工作区 `memory/` 存有跨对话长期记忆（一场对话一本）。聊到下方任一本子涉及的旧话题、约定或背景时，**主动去读对应本子的 `主题视图.md`**（同主题已聚块，不要整本通读 `记忆.md`；查工具历史读 `工具.md` 或打 `/memo 查 <词>`；它不是代码权威来源）：',
-        ]
-        if (runtime.promptIndex) lines.push('', runtime.promptIndex)
-        lines.push(
-          '',
-          '**引用出处格式（读过 memory 作答时必须附带）**：只要某句话依据了 `memory/` 里的记录，在句尾紧跟 `[引:对话名｜主题名]`（未依据 memory 时不要标），用户可在右下角悬浮球「定位原话」一键展开原始聊天。',
-        )
-        return lines.join('\n')
-      },
-    }),
-  )
+  onService('systemPrompt', (subCtx, sp) => {
+    subCtx.effect(() =>
+      sp.section({
+        name: 'memo-long-term',
+        order: 820,
+        text: () => {
+          if (!runtime.knownDirs.length) return ''
+          if (!runtime.promptIndex) refreshPromptIndexSync()
+          const lines = [
+            '## 长期记忆（memory/）',
+            '',
+            '工作区 `memory/` 存有跨对话长期记忆（一场对话一本）。聊到下方任一本子涉及的旧话题、约定或背景时，**主动去读对应本子的 `主题视图.md`**（同主题已聚块，不要整本通读 `记忆.md`；查工具历史读 `工具.md` 或打 `/memo 查 <词>`；它不是代码权威来源）：',
+          ]
+          if (runtime.promptIndex) lines.push('', runtime.promptIndex)
+          lines.push(
+            '',
+            '**引用出处格式（读过 memory 作答时必须附带）**：只要某句话依据了 `memory/` 里的记录，在句尾紧跟 `[引:对话名｜主题名]`（未依据 memory 时不要标），用户可在右下角悬浮球「定位原话」一键展开原始聊天。',
+          )
+          return lines.join('\n')
+        },
+      }),
+    )
+  })
 
   // ══ §4 /memo 命令 ═══════════════════════════════════════════════
   // 只有 /memo 一个命令，on/off/mode/settings 全是它的参数。
   // （三个同前缀命令会让输入框把 /memo 补全成 /memo-off，踩过坑。）
-  ctx.effect(() =>
-    ctx.commands.register({
+  onService('commands', (subCtx, cmds) => {
+    subCtx.effect(() =>
+      cmds.register({
       name: 'memo',
       description: '整理这场对话；on/off 管自动；归纳 跨对话主题归纳；查 跨对话查全某主题',
       input: { hint: '（不加=整理 · on/off=自动 · 归纳=跨对话归纳 · 查 <主题>=跨对话查全）' },
@@ -501,7 +524,8 @@ export function apply(ctx, rawConfig = {}) {
         return ok('开始整理这一场对话，进度见右下角气泡')
       },
     }),
-  )
+    )
+  })
 
   // ══ §5 自动运行 ═════════════════════════════════════════════════
   let dailyCancel = null
@@ -668,10 +692,11 @@ async function checkConfigIntegrity(ctx, config) {
 }
 
   function mountControlApi() {
-    ctx.effect(() => ctx.webServer.register({
-      kind: 'exact',
-      path: '/api/dsh/memo',
-      handler: async (req, res) => {
+    onService('webServer', (subCtx, ws) => {
+      subCtx.effect(() => ws.register({
+        kind: 'exact',
+        path: '/api/dsh/memo',
+        handler: async (req, res) => {
         const send = (code, body) => {
           res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
           res.end(JSON.stringify(body))
@@ -744,7 +769,8 @@ async function checkConfigIntegrity(ctx, config) {
               // 悬浮球点开时按需拉取：列出最近顶层对话，方便一键「整理一次」
               let list = []
               try {
-                const all = (await ctx.sessionQuery.listSessions()) || []
+                const sq = getSessionQuery(ctx)
+                const all = (sq ? await sq.listSessions() : []) || []
                 const top = all
                   .filter((r) => r?.header && !r.header.parentSession && !(r.header.delegationDepth > 0))
                   .sort((a, b) => (b.header.updatedAt || b.header.createdAt || 0) - (a.header.updatedAt || a.header.createdAt || 0))
@@ -875,7 +901,7 @@ async function checkConfigIntegrity(ctx, config) {
                 const controller = new AbortController()
                 const timer = setTimeout(() => controller.abort(), 30000)
                 const t0 = Date.now()
-                const stream = ctx.llm.stream({
+                const stream = (getLlm(ctx)?.stream || (() => { throw new Error('宿主 llm 服务未就绪') })).call(getLlm(ctx), {
                   provider: route.provider, model: route.model,
                   system: '只回一个字：好',
                   messages: [{ role: 'user', content: [{ type: 'text', text: '在吗' }] }],
@@ -909,7 +935,8 @@ async function checkConfigIntegrity(ctx, config) {
               if (!sid) {
                 // 自动识别当前对话：先按标题在全部顶层会话里精确/包含匹配，不再只截前 20 个
                 const hintTitle = String(body.title || '').trim().toLowerCase()
-                const all = (await ctx.sessionQuery.listSessions().catch(() => [])) || []
+                const sq = getSessionQuery(ctx)
+                const all = (sq ? await sq.listSessions().catch(() => []) : []) || []
                 const top = all.filter((r) => r?.header && !r.header.parentSession && !(r.header.delegationDepth > 0))
                 if (hintTitle) {
                   let exactSid = ''
@@ -986,7 +1013,8 @@ async function checkConfigIntegrity(ctx, config) {
           return send(500, { ok: false, error: String(error?.message || error) })
         }
       },
-    }))
+      }))
+    })
   }
 
   function readJson(req) {
@@ -1128,18 +1156,58 @@ function listNotebooks(dir) {
     }, 4000))
   }
 
-  // 工作区列表（记忆现在全落在第一个注册工作区）
+  // 工作区列表：同时兼容 DSH 0.3（ws.path）与 DSH 0.4（reg.environments.mainDirectory(ws.defaultEnvironmentId)）
   async function resolveWorkspaces(ctx) {
+    let reg = null
     let list = []
     try {
-      const reg = ctx.get('workspaceRegistry')
-      if (reg) list = (await reg.list()) || []
+      reg = getSvc(ctx, 'workspaceRegistry')
+      if (reg && typeof reg.list === 'function') list = (await reg.list()) || []
     } catch { /* ignore */ }
     const out = []
+    const seen = new Set()
+    const pushWs = (p, title) => {
+      const dir = String(p || '').trim()
+      if (!dir) return
+      const key = normPath(dir)
+      if (seen.has(key)) return
+      seen.add(key)
+      out.push({ path: dir, title: title || path.basename(dir) })
+    }
     for (const ws of list) {
-      const p = ws?.path
-      if (!p) continue
-      out.push({ path: p, title: ws.title || path.basename(p) })
+      let p = ws?.path || ''
+      if (!p && ws?.defaultEnvironmentId && reg?.environments) {
+        try {
+          if (typeof reg.environments.mainDirectory === 'function') {
+            p = reg.environments.mainDirectory(ws.defaultEnvironmentId) || ''
+          }
+          if (!p && typeof reg.environments.get === 'function') {
+            const env = reg.environments.get(ws.defaultEnvironmentId)
+            const r0 = Array.isArray(env?.resources) ? env.resources[0] : null
+            p = r0?.path || r0?.directory || ''
+          }
+        } catch { /* ignore */ }
+      }
+      if (!p && typeof ws?.getSessionHeaders === 'function') {
+        try {
+          const hdrs = ws.getSessionHeaders() || []
+          const hit = hdrs.find((h) => h?.cwd)
+          if (hit?.cwd) p = hit.cwd
+        } catch { /* ignore */ }
+      }
+      if (p) pushWs(p, ws?.title)
+    }
+    // 兜底：若 registry 未返回路径，从顶层会话 header.cwd 收集已有工作区
+    if (!out.length) {
+      try {
+        const sq = getSessionQuery(ctx)
+        const all = (sq && typeof sq.listSessions === 'function') ? ((await sq.listSessions()) || []) : []
+        for (const r of all) {
+          if (r?.header?.cwd && !r.header.parentSession && !(r.header.delegationDepth > 0)) {
+            pushWs(r.header.cwd)
+          }
+        }
+      } catch { /* ignore */ }
     }
     runtime.knownDirs = out.map((w) => path.join(w.path, 'memory')).filter((d) => existsSync(path.join(d, '目录.md')))
     return out
@@ -1148,7 +1216,8 @@ function listNotebooks(dir) {
   // 列出某个目录下的候选对话（排除子会话/委托会话——它们的日志是
   // 上一场的边角料，混进来会污染条目）
   async function listCandidates(ctx, ws) {
-    const all = await ctx.sessionQuery.listSessions()
+    const sq = getSessionQuery(ctx)
+    const all = (sq ? await sq.listSessions() : []) || []
     const target = normPath(ws.path)
     return all
       .filter((r) => r?.header && !r.header.parentSession && !(r.header.delegationDepth > 0))
@@ -1377,7 +1446,8 @@ function listNotebooks(dir) {
     runtime.phase = 'reading'; runtime.phaseSince = Date.now()
     const readT0 = Date.now()
     readCount++
-    const snapshot = await ctx.sessionQuery.readSession(sid)
+    const sq = getSessionQuery(ctx)
+    const snapshot = sq ? await sq.readSession(sid) : null
     const readMs = Date.now() - readT0
     const all = snapshot.events || []
     const events = all.filter((e) => e.seq > fromSeq)          // 只处理 lastSeq 之后的新增
@@ -1407,11 +1477,16 @@ function listNotebooks(dir) {
     // 之前记录失败的缺口区间：仅补跑 lastSeq 之前（已被跳过）的缺口，避免与本次新事件重复
     let failedRanges = Array.isArray(entry?.failedRanges) ? entry.failedRanges.map((r) => ({ ...r })) : []
     const retryChunks = []
+    const emptyRetryRanges = []
     for (const r of failedRanges) {
       if (r.from > fromSeq) continue
       const slice = all.filter((e) => e.seq >= r.from && e.seq <= r.to)
       const rc = chunkItems(renderItems(slice, config), config.maxChunkChars)
+      if (!rc.length) { emptyRetryRanges.push(r); continue }
       for (const c of rc) retryChunks.push({ ...c, _retryRange: r })
+    }
+    if (emptyRetryRanges.length) {
+      failedRanges = failedRanges.filter((r) => !emptyRetryRanges.some((e) => e.from === r.from && e.to === r.to))
     }
 
     // 统计碎主题及其指纹（用于判断本轮有没有新碎主题，没变就跳过并筐，避免每次 /memo 空烧）
@@ -1554,17 +1629,17 @@ function listNotebooks(dir) {
             addFailedRange(from, to, runtime.quotaAbort)
             abortedHere = true
           } else {
-            // 三次都不成：才写占位并记进 failedRanges，下轮自动补跑
+            // 三次都不成：才写占位并记进 failedRanges，下轮自动补跑（若是重跑旧失败段且本子里已有同区间占位，不再重复追加）
             chunkFails++
-            const e = {
-              time: fmtTime(Date.now()),
-              type: '事实',
-              topic: '',
-              text: `⚠️ 这一段没记成（seq ${from}~${to}）：${String(error?.message || error).slice(0, 80)}`,
+            const stubPrefix = `⚠️ 这一段没记成（seq ${from}~${to}）`
+            const stubText = `${stubPrefix}：${String(error?.message || error).slice(0, 80)}`
+            const alreadyStubbed = chunk._retryRange && entries.some((x) => String(x?.text || '').startsWith(stubPrefix))
+            if (!alreadyStubbed) {
+              const e = { time: fmtTime(Date.now()), type: '事实', topic: '', text: stubText }
+              entries.push(e)
+              lines.push(renderEntryLine(e))
             }
-            entries.push(e)
-            lines.push(renderEntryLine(e))
-            runtime.lastError = e.text
+            runtime.lastError = stubText
             addFailedRange(from, to, error?.message || error)
             // 连续失败熔断：网络一直不通时，别把整本都写成占位条目
             if (++consecutiveFails >= 3) {
@@ -2109,7 +2184,8 @@ async function discoverHostModels(ctx) {
   // 1) 通过 DSH 官方 ctx.llm API：先拿已注册 provider 列表，再逐个 await listModels(provider)
   //    严禁无参调用 llm.listModels()（在 dsh-llm 里会返回 rejected Promise 导致进程崩溃！）
   try {
-    const llm = ctx?.llm
+    let llm = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined
+    if (!llm) { try { llm = ctx?.llm } catch { llm = undefined } }
     if (llm) {
       const providerIds = new Set()
       if (typeof llm.listProviders === 'function') {
@@ -2270,11 +2346,13 @@ async function callOnce(ctx, route, system, user, maxTokens = 16000) {
       const isRecord = io.stage === 'record'
       const rawEffort = isRecord ? config.recordReasoning : config.mergeReasoning
       const effort = String(rawEffort ?? (isRecord ? DEFAULTS.recordReasoning : DEFAULTS.mergeReasoning)).trim()
-      const stream = ctx.llm.stream({
+      const safeSystem = sanitizeUtf16(system)
+      const safeUser = sanitizeUtf16(user)
+      const stream = (getLlm(ctx)?.stream || (() => { throw new Error('宿主 llm 服务未就绪') })).call(getLlm(ctx), {
         provider: route.provider,
         model: route.model,
-        system,
-        messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+        system: safeSystem,
+        messages: [{ role: 'user', content: [{ type: 'text', text: safeUser }] }],
         maxTokens,
         ...(effort ? { reasoningEffort: effort } : {}),
         temperature: 0.2,
@@ -2473,6 +2551,24 @@ async function callOnce(ctx, route, system, user, maxTokens = 16000) {
     return false
   }
 
+  // 修复孤立 UTF-16 代理项（emoji 等 4 字节字符被 .slice() 拦腰截断后会产生半个代理项，
+  // 导致 DeepSeek 等严格 JSON/UTF-8 服务端直接报 Failed to parse the request body as JSON）
+  function sanitizeUtf16(input) {
+    let s = String(input ?? '')
+    if (typeof s.toWellFormed === 'function') s = s.toWellFormed()
+    else s = s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+    return s.replace(/\u0000/g, '')
+  }
+
+  function safeSlice(input, max) {
+    const s = String(input ?? '')
+    if (!Number.isFinite(max) || max <= 0 || s.length <= max) return sanitizeUtf16(s)
+    let end = max
+    const code = s.charCodeAt(end - 1)
+    if (code >= 0xD800 && code <= 0xDBFF) end -= 1   // 不在代理对中间下刀
+    return sanitizeUtf16(s.slice(0, end))
+  }
+
   function renderItems(events, config) {
     const items = []
     let skipMemoReply = false
@@ -2492,14 +2588,14 @@ async function callOnce(ctx, route, system, user, maxTokens = 16000) {
           continue
         }
         skipMemoReply = false
-        const text = rawText.slice(0, config.maxCharsPerEntry).trim()
+        const text = safeSlice(rawText, config.maxCharsPerEntry).trim()
         const time = fmtTime(e.time)
         items.push({ seq: e.seq, time, text, line: text ? `[${time}] 你：${text}` : null })
         continue
       }
       if (e.type === 'assistant/message') {
         if (skipMemoReply) { items.push({ seq: e.seq, line: null }); continue }
-        const text = messageText(e.data?.message).slice(0, config.maxCharsPerEntry).trim()
+        const text = safeSlice(messageText(e.data?.message), config.maxCharsPerEntry).trim()
         const time = fmtTime(e.time)
         items.push({ seq: e.seq, time, text, line: text ? `[${time}] 我：${text}` : null })
         continue
@@ -3155,7 +3251,8 @@ function collectToolEvents(events, config) {
 
   async function titleOf(ctx, sid) {
     try {
-      const snap = await ctx.sessionQuery.readTitle(sid)
+      const sq = getSessionQuery(ctx)
+      const snap = sq ? await sq.readTitle(sid) : null
       return snap?.title || ''
     } catch { return '' }
   }
@@ -3163,8 +3260,9 @@ function collectToolEvents(events, config) {
   async function lastSeqOf(ctx, sid) {
     try {
       readCount++
-      const snap = await ctx.sessionQuery.readSession(sid)
-      const events = snap.events || []
+      const sq = getSessionQuery(ctx)
+      const snap = sq ? await sq.readSession(sid) : null
+      const events = snap?.events || []
       return events.length ? events[events.length - 1].seq : -1
     } catch { return -1 }
   }
@@ -3716,7 +3814,8 @@ function collectToolEvents(events, config) {
     const sessionCache = new Map()
     const loadDialogLines = async (sid) => {
       if (sessionCache.has(sid)) return sessionCache.get(sid)
-      const snap = await ctx.sessionQuery.readSession(sid).catch(() => null)
+      const sq = getSessionQuery(ctx)
+      const snap = sq ? await sq.readSession(sid).catch(() => null) : null
       const events = (snap && snap.events) || []
       const dlines = []
       const bySeq = new Map()
@@ -4112,7 +4211,7 @@ function collectToolEvents(events, config) {
     let text = ''
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), config.callTimeoutMs)
-    const stream = ctx.llm.stream({
+    const stream = (getLlm(ctx)?.stream || (() => { throw new Error('宿主 llm 服务未就绪') })).call(getLlm(ctx), {
       provider: route.provider,
       model: route.model,
       system: '把给定的跨对话时间线压缩成 3~5 句归纳段：这件事从哪起、经过什么阶段、现在定在哪。只依据原文，不补充编造；时间照抄条目里给的。只输出正文。',
